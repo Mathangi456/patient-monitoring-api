@@ -3,12 +3,12 @@ from sqlalchemy.orm import sessionmaker, declarative_base
 from urllib.parse import quote_plus
 
 DB_USER = "root"
-DB_PASSWORD = "Shiva0801@"   
+DB_PASSWORD = "Shiva0801@"
 DB_HOST = "localhost"
 DB_PORT = "3306"
 DB_NAME = "patient_db"
 
-# quote_plus safely escapes special characters like @ : / etc. in the password
+# Safely escape special characters in the password
 DATABASE_URL = f"mysql+pymysql://{DB_USER}:{quote_plus(DB_PASSWORD)}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 
 engine = create_engine(DATABASE_URL, echo=True)
