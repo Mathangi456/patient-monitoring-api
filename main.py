@@ -1,52 +1,17 @@
-from fastapi import FastAPI, HTTPException, Query, Path
-from typing import Annotated, Literal
-from pydantic import BaseModel, Field, computed_field
-import json
+from typing import Annotated, Optional, List
 
-app = FastAPI()
+from fastapi import FastAPI, HTTPException, Query, Path, Depends
+from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy.orm import Session
 
+from database import engine, get_db, Base
+from models import PatientDB, DoctorDB
+from auth import hash_password, verify_password, create_access_token, get_current_doctor
+import schemas
 
-# ---------------------- Patient Model ----------------------
-class Patient(BaseModel):
-    id: Annotated[str, Field(..., description="Patient ID", examples=["P001"])]
-    name: Annotated[str, Field(..., description="Patient Name")]
-    city: Annotated[str, Field(..., description="City")]
-    age: Annotated[int, Field(..., ge=0, description="Age")]
-    gender: Annotated[Literal["Male", "Female", "Other"], Field(...)]
-    height: Annotated[float, Field(..., gt=0, description="Height in meters")]
-    weight: Annotated[float, Field(..., gt=0, description="Weight in kg")]
+Base.metadata.create_all(bind=engine)
 
-    @computed_field
-    @property
-    def bmi(self) -> float:
-        return round(self.weight / (self.height ** 2), 2)
-
-    @computed_field
-    @property
-    def verdict(self) -> str:
-        if self.bmi < 18.5:
-            return "Underweight"
-        elif self.bmi < 25:
-            return "Normal"
-        elif self.bmi < 30:
-            return "Overweight"
-        else:
-            return "Obese"
-
-
-
-def load_data():
-    try:
-        with open("patients.json", "r") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {}
-
-
-def save_data(data):
-    with open("patients.json", "w") as f:
-        json.dump(data, f, indent=4)
-
+app = FastAPI(title="Patient Monitoring System API")
 
 
 @app.get("/")
@@ -59,107 +24,121 @@ def about():
     return {"message": "A fully functional Patient Monitoring System"}
 
 
-@app.get("/view")
-def view():
-    return load_data()
+@app.post("/signup", response_model=schemas.DoctorResponse, status_code=201)
+def signup(doctor: schemas.DoctorCreate, db: Session = Depends(get_db)):
+    existing = db.query(DoctorDB).filter(DoctorDB.username == doctor.username).first()
+    if existing:
+        raise HTTPException(status_code=400, detail="Username already taken")
+
+    new_doctor = DoctorDB(
+        username=doctor.username,
+        hashed_password=hash_password(doctor.password),
+    )
+    db.add(new_doctor)
+    db.commit()
+    db.refresh(new_doctor)
+    return new_doctor
 
 
+@app.post("/login", response_model=schemas.Token)
+def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    doctor = db.query(DoctorDB).filter(DoctorDB.username == form_data.username).first()
 
-@app.get("/patient/{patient_id}")
+    if not doctor or not verify_password(form_data.password, doctor.hashed_password):
+        raise HTTPException(status_code=401, detail="Incorrect username or password")
+
+    access_token = create_access_token(data={"sub": doctor.username})
+    return {"access_token": access_token, "token_type": "bearer"}
+
+
+@app.get("/view", response_model=List[schemas.PatientResponse])
+def view(db: Session = Depends(get_db)):
+    return db.query(PatientDB).all()
+
+
+@app.get("/patient/{patient_id}", response_model=schemas.PatientResponse)
 def get_patient(
-    patient_id: Annotated[str, Path(description="Patient ID")]
+    patient_id: Annotated[str, Path(description="Patient ID")],
+    db: Session = Depends(get_db),
 ):
-    data = load_data()
-
-    if patient_id not in data:
+    patient = db.query(PatientDB).filter(PatientDB.id == patient_id).first()
+    if not patient:
         raise HTTPException(status_code=404, detail="Patient not found")
+    return patient
 
-    return data[patient_id]
 
-
-@app.post("/create")
-def create_patient(patient: Patient):
-    data = load_data()
-
-    if patient.id in data:
+@app.post("/create", response_model=schemas.PatientResponse, status_code=201)
+def create_patient(
+    patient: schemas.PatientCreate,
+    db: Session = Depends(get_db),
+    current_doctor: DoctorDB = Depends(get_current_doctor),
+):
+    existing = db.query(PatientDB).filter(PatientDB.id == patient.id).first()
+    if existing:
         raise HTTPException(status_code=400, detail="Patient already exists")
 
-    data[patient.id] = patient.model_dump()
-
-    save_data(data)
-
-    return {
-        "message": "Patient added successfully",
-        "patient": patient
-    }
+    new_patient = PatientDB(**patient.model_dump())
+    db.add(new_patient)
+    db.commit()
+    db.refresh(new_patient)
+    return new_patient
 
 
-
-@app.put("/update/{patient_id}")
-def update_patient(patient_id: str, patient: Patient):
-    data = load_data()
-
-    if patient_id not in data:
+@app.patch("/update/{patient_id}", response_model=schemas.PatientResponse)
+def update_patient(
+    patient_id: str,
+    patient: schemas.PatientUpdate,
+    db: Session = Depends(get_db),
+    current_doctor: DoctorDB = Depends(get_current_doctor),
+):
+    db_patient = db.query(PatientDB).filter(PatientDB.id == patient_id).first()
+    if not db_patient:
         raise HTTPException(status_code=404, detail="Patient not found")
 
-    patient_dict = patient.model_dump()
-    patient_dict["id"] = patient_id  # keep URL id and body id consistent
+    update_data = patient.model_dump(exclude_unset=True)
+    for key, value in update_data.items():
+        setattr(db_patient, key, value)
 
-    data[patient_id] = patient_dict
-
-    save_data(data)
-
-    return {
-        "message": "Patient updated successfully"
-    }
+    db.commit()
+    db.refresh(db_patient)
+    return db_patient
 
 
 @app.delete("/delete/{patient_id}")
-def delete_patient(patient_id: str):
-    data = load_data()
-
-    if patient_id not in data:
+def delete_patient(
+    patient_id: str,
+    db: Session = Depends(get_db),
+    current_doctor: DoctorDB = Depends(get_current_doctor),
+):
+    db_patient = db.query(PatientDB).filter(PatientDB.id == patient_id).first()
+    if not db_patient:
         raise HTTPException(status_code=404, detail="Patient not found")
 
-    del data[patient_id]
-
-    save_data(data)
-
-    return {
-        "message": "Patient deleted successfully"
-    }
+    db.delete(db_patient)
+    db.commit()
+    return {"message": "Patient deleted successfully"}
 
 
-
-@app.get("/filter")
+@app.get("/filter", response_model=List[schemas.PatientResponse])
 def filter_patients(
-    city: str = Query(None),
-    gender: str = Query(None),
-    verdict: str = Query(None)
+    city: Optional[str] = Query(None),
+    gender: Optional[str] = Query(None),
+    verdict: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
 ):
-    data = load_data()
-    result = {}
+    query = db.query(PatientDB)
 
-    for pid, patient_dict in data.items():
-        patient = Patient(id=pid, **{k: v for k, v in patient_dict.items() if k not in ("id","bmi", "verdict")})
+    if city:
+        query = query.filter(PatientDB.city.ilike(city))
+    if gender:
+        query = query.filter(PatientDB.gender.ilike(gender))
 
-        if city and patient.city.lower() != city.lower():
-            continue
-        if gender and patient.gender.lower() != gender.lower():
-            continue
-        if verdict and patient.verdict.lower() != verdict.lower():
-            continue
+    patients = query.all()
 
-        result[pid] = patient.model_dump()
+    if verdict:
+        patients = [
+            p for p in patients
+            if schemas.PatientResponse.model_validate(p).verdict.lower() == verdict.lower()
+        ]
 
-    return result
-
-
-
-
-
-
-
-
-
-    
+    return patients
