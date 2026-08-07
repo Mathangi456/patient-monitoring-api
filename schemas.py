@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Annotated, Literal, Optional
 from pydantic import BaseModel, Field, computed_field
 
@@ -60,3 +61,37 @@ class DoctorResponse(BaseModel):
 class Token(BaseModel):
     access_token: str
     token_type: str = "bearer"
+
+
+# ---------------------- Vitals ----------------------
+
+class VitalsCreate(BaseModel):
+    systolic: Annotated[int, Field(..., ge=50, le=250, description="Systolic BP (mmHg)")]
+    diastolic: Annotated[int, Field(..., ge=30, le=150, description="Diastolic BP (mmHg)")]
+    heart_rate: Annotated[int, Field(..., ge=20, le=250, description="Heart rate (bpm)")]
+    temperature: Annotated[float, Field(..., ge=30, le=45, description="Temperature (Celsius)")]
+    spo2: Annotated[int, Field(..., ge=50, le=100, description="Oxygen saturation (%)")]
+
+
+class VitalsResponse(BaseModel):
+    id: int
+    patient_id: str
+    systolic: int
+    diastolic: int
+    heart_rate: int
+    temperature: float
+    spo2: int
+    recorded_at: datetime
+    model_config = {"from_attributes": True}
+
+
+# ---------------------- Dashboard ----------------------
+
+class DashboardStats(BaseModel):
+    total_patients: int
+    average_bmi: float
+    underweight_count: int
+    normal_count: int
+    overweight_count: int
+    obese_count: int
+    city_breakdown: dict[str, int]

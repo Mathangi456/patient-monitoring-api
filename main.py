@@ -1,17 +1,29 @@
 from typing import Annotated, Optional, List
 
 from fastapi import FastAPI, HTTPException, Query, Path, Depends
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
 from database import engine, get_db, Base
-from models import PatientDB, DoctorDB
+from models import PatientDB, DoctorDB, VitalsDB
 from auth import hash_password, verify_password, create_access_token, get_current_doctor
 import schemas
 
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Patient Monitoring System API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/")
@@ -51,9 +63,15 @@ def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depend
     return {"access_token": access_token, "token_type": "bearer"}
 
 
+# ---------------------- Patients ----------------------
+
 @app.get("/view", response_model=List[schemas.PatientResponse])
-def view(db: Session = Depends(get_db)):
-    return db.query(PatientDB).all()
+def view(
+    db: Session = Depends(get_db),
+    skip: int = Query(0, ge=0, description="Number of records to skip"),
+    limit: int = Query(50, ge=1, le=200, description="Max records to return"),
+):
+    return db.query(PatientDB).offset(skip).limit(limit).all()
 
 
 @app.get("/patient/{patient_id}", response_model=schemas.PatientResponse)
@@ -142,3 +160,101 @@ def filter_patients(
         ]
 
     return patients
+
+
+# ---------------------- Vitals ----------------------
+
+@app.post(
+    "/patient/{patient_id}/vitals",
+    response_model=schemas.VitalsResponse,
+    status_code=201,
+)
+def add_vitals(
+    patient_id: str,
+    vitals: schemas.VitalsCreate,
+    db: Session = Depends(get_db),
+    current_doctor: DoctorDB = Depends(get_current_doctor),
+):
+    patient = db.query(PatientDB).filter(PatientDB.id == patient_id).first()
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found")
+
+    new_vitals = VitalsDB(patient_id=patient_id, **vitals.model_dump())
+    db.add(new_vitals)
+    db.commit()
+    db.refresh(new_vitals)
+    return new_vitals
+
+
+@app.get(
+    "/patient/{patient_id}/vitals",
+    response_model=List[schemas.VitalsResponse],
+)
+def get_vitals(
+    patient_id: str,
+    db: Session = Depends(get_db),
+):
+    patient = db.query(PatientDB).filter(PatientDB.id == patient_id).first()
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found")
+
+    return (
+        db.query(VitalsDB)
+        .filter(VitalsDB.patient_id == patient_id)
+        .order_by(VitalsDB.recorded_at.asc())
+        .all()
+    )
+
+
+@app.delete("/vitals/{vitals_id}")
+def delete_vitals(
+    vitals_id: int,
+    db: Session = Depends(get_db),
+    current_doctor: DoctorDB = Depends(get_current_doctor),
+):
+    vitals = db.query(VitalsDB).filter(VitalsDB.id == vitals_id).first()
+    if not vitals:
+        raise HTTPException(status_code=404, detail="Vitals record not found")
+
+    db.delete(vitals)
+    db.commit()
+    return {"message": "Vitals record deleted successfully"}
+
+
+# ---------------------- Dashboard ----------------------
+
+@app.get("/dashboard/stats", response_model=schemas.DashboardStats)
+def dashboard_stats(db: Session = Depends(get_db)):
+    patients = db.query(PatientDB).all()
+
+    if not patients:
+        return schemas.DashboardStats(
+            total_patients=0,
+            average_bmi=0,
+            underweight_count=0,
+            normal_count=0,
+            overweight_count=0,
+            obese_count=0,
+            city_breakdown={},
+        )
+
+    responses = [schemas.PatientResponse.model_validate(p) for p in patients]
+
+    verdict_counts = {"Underweight": 0, "Normal": 0, "Overweight": 0, "Obese": 0}
+    city_breakdown: dict[str, int] = {}
+
+    for r in responses:
+        verdict_counts[r.verdict] += 1
+        city_breakdown[r.city] = city_breakdown.get(r.city, 0) + 1
+
+    avg_bmi = round(sum(r.bmi for r in responses) / len(responses), 2)
+
+    return schemas.DashboardStats(
+        total_patients=len(responses),
+        average_bmi=avg_bmi,
+        underweight_count=verdict_counts["Underweight"],
+        normal_count=verdict_counts["Normal"],
+        overweight_count=verdict_counts["Overweight"],
+        obese_count=verdict_counts["Obese"],
+        city_breakdown=city_breakdown,
+    )
