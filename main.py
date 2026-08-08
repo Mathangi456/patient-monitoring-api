@@ -19,6 +19,7 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "http://localhost:3000",
+        "https://patient-monitoring-api.vercel.app",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -258,3 +259,4 @@ def dashboard_stats(db: Session = Depends(get_db)):
         obese_count=verdict_counts["Obese"],
         city_breakdown=city_breakdown,
     )
+
